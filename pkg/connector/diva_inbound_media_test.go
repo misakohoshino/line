@@ -184,6 +184,7 @@ func TestDIVAInboundImageMediaFailureFallsBackToJSONOnce(t *testing.T) {
 	received := startDIVAInboundMediaWorker(t)
 	logs := &divaSyncBuffer{}
 	lc := newDIVAV2TestClient(logs)
+	setDIVAMediaRetryDelays(t, 10*time.Millisecond, 10*time.Millisecond) // AI_EXC #558: failed downloads are retried first
 
 	oldPrepare := divaPrepareInboundMedia
 	divaPrepareInboundMedia = func(_ *LineClient, _ context.Context, kind handlers.MediaKind, _ line.Message, _ string) (*divaInboundMedia, error) {
