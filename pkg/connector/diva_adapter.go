@@ -26,15 +26,79 @@ const (
 	defaultDIVAMediaWebhookTimeout = 2 * time.Minute
 	defaultDIVASendTimeout         = 10 * time.Second
 	defaultDIVAInboundMediaMax     = 32 << 20
-	divaInboundMediaMaxConcurrent  = 2
-	divaEncryptedMediaOverhead     = 32
+	// AI_EXC #558 (ServerB docs/03-1 §6, 2026-12-10): three downloads at once,
+	// so a driver posting three screenshots together gets all three read.
+	divaInboundMediaMaxConcurrent = 3
+	divaEncryptedMediaOverhead    = 32
 )
 
 var (
 	divaHTTPClient      = &http.Client{Timeout: defaultDIVAWebhookTimeout}
 	divaMediaHTTPClient = &http.Client{Timeout: defaultDIVAMediaWebhookTimeout}
 	divaInboundMediaSem = make(chan struct{}, divaInboundMediaMaxConcurrent)
+	// More media than free slots waits in line instead of being dropped. A
+	// message still waiting after this long goes on as descriptor only, so an
+	// image flood (an ad account posting 20 pictures) cannot pile up forever.
+	divaInboundMediaQueueWait = time.Minute
+	// A failed download (OBS hiccup) is tried again after these pauses. Errors
+	// marked divaMediaPermanentError (too large, cannot decrypt, bad type) are
+	// not retried.
+	divaInboundMediaRetryDelays = []time.Duration{time.Second, 2 * time.Second}
 )
+
+// divaMediaPermanentError marks a media failure a retry cannot fix.
+type divaMediaPermanentError struct{ err error }
+
+func (e divaMediaPermanentError) Error() string { return e.err.Error() }
+func (e divaMediaPermanentError) Unwrap() error { return e.err }
+
+func divaMediaPermanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return divaMediaPermanentError{err: err}
+}
+
+// acquireDIVAInboundMediaSlot waits up to divaInboundMediaQueueWait for a
+// download slot. It reports whether a slot was taken and how long it waited.
+func acquireDIVAInboundMediaSlot() (bool, time.Duration) {
+	select {
+	case divaInboundMediaSem <- struct{}{}:
+		return true, 0
+	default:
+	}
+	started := time.Now()
+	timer := time.NewTimer(divaInboundMediaQueueWait)
+	defer timer.Stop()
+	select {
+	case divaInboundMediaSem <- struct{}{}:
+		return true, time.Since(started)
+	case <-timer.C:
+		return false, time.Since(started)
+	}
+}
+
+// loadDIVAInboundMedia runs the loader, retrying a failed download after the
+// divaInboundMediaRetryDelays pauses. It never retries a permanent error or
+// past ctx. It returns the media, the number of attempts and the last error.
+func loadDIVAInboundMedia(ctx context.Context, loader divaInboundMediaLoader) (*divaInboundMedia, int, error) {
+	attempts := 0
+	for {
+		attempts++
+		media, err := loader(ctx)
+		var permanent divaMediaPermanentError
+		if err == nil || errors.As(err, &permanent) || attempts > len(divaInboundMediaRetryDelays) || ctx.Err() != nil {
+			return media, attempts, err
+		}
+		pause := time.NewTimer(divaInboundMediaRetryDelays[attempts-1])
+		select {
+		case <-ctx.Done():
+			pause.Stop()
+			return nil, attempts, err
+		case <-pause.C:
+		}
+	}
+}
 
 type divaInboundEvent struct {
 	Text      string `json:"text"`
@@ -180,7 +244,7 @@ func (lc *LineClient) prepareDIVAInboundMedia(ctx context.Context, kind handlers
 	maxBytes := divaInboundMediaMaxBytes()
 	if rawSize := strings.TrimSpace(msg.ContentMetadata["FILE_SIZE"]); rawSize != "" {
 		if size, err := strconv.ParseInt(rawSize, 10, 64); err == nil && size > maxBytes+divaEncryptedMediaOverhead {
-			return nil, fmt.Errorf("LINE %s metadata size %d exceeds DIVA media limit %d", kind, size, maxBytes)
+			return nil, divaMediaPermanent(fmt.Errorf("LINE %s metadata size %d exceeds DIVA media limit %d", kind, size, maxBytes))
 		}
 	}
 
@@ -193,29 +257,29 @@ func (lc *LineClient) prepareDIVAInboundMedia(ctx context.Context, kind handlers
 		return nil, fmt.Errorf("LINE %s has no fetchable media source", kind)
 	}
 	if int64(len(fetched.Data)) > maxBytes+divaEncryptedMediaOverhead {
-		return nil, fmt.Errorf("LINE %s download size %d exceeds DIVA media limit %d", kind, len(fetched.Data), maxBytes)
+		return nil, divaMediaPermanent(fmt.Errorf("LINE %s download size %d exceeds DIVA media limit %d", kind, len(fetched.Data), maxBytes))
 	}
 	mediaData, err := h.DecryptFetchedMedia(fetched.Data, decryptedBody, msg.ContentMetadata, kind)
 	if err != nil {
-		return nil, err
+		return nil, divaMediaPermanent(err)
 	}
 	if len(mediaData) == 0 {
-		return nil, fmt.Errorf("LINE %s decrypted to empty media", kind)
+		return nil, divaMediaPermanent(fmt.Errorf("LINE %s decrypted to empty media", kind))
 	}
 	if int64(len(mediaData)) > maxBytes {
-		return nil, fmt.Errorf("LINE %s size %d exceeds DIVA media limit %d", kind, len(mediaData), maxBytes)
+		return nil, divaMediaPermanent(fmt.Errorf("LINE %s size %d exceeds DIVA media limit %d", kind, len(mediaData), maxBytes))
 	}
 	preliminaryName, err := divaMediaFileName(kind, msg, decryptedBody, "")
 	if err != nil {
-		return nil, err
+		return nil, divaMediaPermanent(err)
 	}
 	mimeType, err := divaMediaMimeType(kind, mediaData, preliminaryName)
 	if err != nil {
-		return nil, err
+		return nil, divaMediaPermanent(err)
 	}
 	fileName, err := divaMediaFileName(kind, msg, decryptedBody, mimeType)
 	if err != nil {
-		return nil, err
+		return nil, divaMediaPermanent(err)
 	}
 	return &divaInboundMedia{Data: mediaData, MimeType: mimeType, FileName: fileName}, nil
 }
@@ -582,26 +646,33 @@ func (lc *LineClient) forwardDIVAInbound(encode func() ([]byte, error), mediaLoa
 		requestTimeout := defaultDIVAWebhookTimeout
 
 		if mediaLoader != nil {
-			mediaSlot := false
-			select {
-			case divaInboundMediaSem <- struct{}{}:
-				mediaSlot = true
-			default:
+			// Wait in line for a download slot (AI_EXC #558): only a message still
+			// waiting after divaInboundMediaQueueWait goes on without its media.
+			// Text messages never come here, so waiting images never hold up text.
+			mediaSlot, waited := acquireDIVAInboundMediaSlot()
+			if !mediaSlot {
 				lc.UserLogin.Bridge.Log.Warn().
 					Str("message_id", messageID).
 					Int("max_concurrent", divaInboundMediaMaxConcurrent).
-					Msg("DIVA inbound media concurrency full; sending descriptor only")
+					Dur("waited", waited).
+					Msg("DIVA inbound media queue wait timed out; sending descriptor only")
+			} else if waited > 0 {
+				lc.UserLogin.Bridge.Log.Debug().
+					Str("message_id", messageID).
+					Dur("waited", waited).
+					Msg("DIVA inbound media waited for a download slot")
 			}
 			if mediaSlot {
 				defer func() { <-divaInboundMediaSem }()
 				mediaCtx, mediaCancel := context.WithTimeout(context.Background(), defaultDIVAMediaWebhookTimeout)
-				media, mediaErr := mediaLoader(mediaCtx)
+				media, attempts, mediaErr := loadDIVAInboundMedia(mediaCtx, mediaLoader)
 				mediaCancel()
 				if mediaErr != nil {
 					// Descriptor JSON is still useful. Media failure must not delete the
 					// event or make LINE receive depend on OBS availability.
 					lc.UserLogin.Bridge.Log.Warn().Err(mediaErr).
 						Str("message_id", messageID).
+						Int("attempts", attempts).
 						Msg("DIVA inbound media unavailable; sending descriptor only")
 				} else if media != nil {
 					multipartBody, multipartType, buildErr := buildDIVAInboundMultipart(payload, media)
